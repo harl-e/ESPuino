@@ -29,6 +29,7 @@
 #include <atomic>
 #include <cmath>
 #include <esp_task_wdt.h>
+#include <freertos/queue.h>
 #include <freertos/task.h>
 #include <random>
 
@@ -178,6 +179,21 @@ static uint32_t AudioPlayer_AudiobookTrackEofTimestamp = 0;
 Playlist *newPlayList = nullptr;
 bool newPlayListAvailable = false;
 
+struct AudioPlayerGaplessEvent {
+	Audio::GaplessEvent type;
+	uint32_t cookie;
+};
+
+static QueueHandle_t AudioPlayer_GaplessEventQueue = nullptr;
+static bool AudioPlayer_GaplessPlaylistActive = false;
+static bool AudioPlayer_GaplessNextPlaylistActive = false;
+static bool AudioPlayer_GaplessRestartCurrent = false;
+static std::atomic<bool> AudioPlayer_GaplessEventOverflow {false};
+static bool AudioPlayer_GaplessNvsPending = false;
+static uint32_t AudioPlayer_GaplessNvsTimestamp = 0;
+static uint16_t AudioPlayer_GaplessNvsTrack = 0;
+static uint32_t AudioPlayer_GaplessLastStarvations = 0;
+
 static bool AudioPlayer_UploadActive = false;
 static bool AudioPlayer_WasPausedBeforeUpload = false; // remember pre-upload pause state
 static bool gResetOldRfidOnIdle = false; // release the "don't accept same rfid twice"-lock on next idle-state
@@ -211,6 +227,7 @@ static size_t AudioPlayer_NvsRfidWriteWrapper(const char *_rfidCardId, const uin
 static void AudioPlayer_ClearCover(void);
 static void audio_id3image(File &file, const size_t pos, const size_t size);
 static void audio_oggimage(File &file, std::vector<uint32_t> v);
+static uint32_t AudioPlayer_AudibleCurrentTime(void);
 
 void AudioPlayer_NotifyUploadStart(void) {
 	if (AudioPlayer_UploadActive) {
@@ -264,10 +281,10 @@ void Audio_InfoCallback(Audio::msg_t m) {
 			// match (seeking earlier, before the bitrate settles, both mis-positions and desyncs the
 			// clock). Guards: only when a resume is pending, the target is within the file, and we are
 			// not already there (a VBR file the lib already positioned at connect).
-			if (AudioPlayer_resumeSeekPendingSecs > 0 && audio != nullptr) {
+			if (AudioPlayer_resumeSeekPendingSecs > 0 && audio != nullptr && !audio->hasPendingGaplessBoundaries()) {
 				const uint32_t target = AudioPlayer_resumeSeekPendingSecs;
 				AudioPlayer_resumeSeekPendingSecs = 0; // one-shot regardless of outcome
-				if (target < audio->getAudioFileDuration() && target > audio->getAudioCurrentTime() + 3) {
+				if (target < audio->getAudioFileDuration() && target > AudioPlayer_AudibleCurrentTime() + 3) {
 					if (audio->setAudioPlayTime(target)) {
 						Log_Printf(LOGLEVEL_NOTICE, "Resume: deferred seek to position %u", target);
 					}
@@ -286,6 +303,9 @@ void Audio_InfoCallback(Audio::msg_t m) {
 			break;
 		}
 		case Audio::evt_id3data: {
+			if (audio != nullptr && audio->hasPendingGaplessBoundaries()) {
+				break;
+			}
 			if (!m.msg) {
 				break;
 			}
@@ -343,6 +363,9 @@ void Audio_InfoCallback(Audio::msg_t m) {
 			break;
 		}
 		case Audio::evt_image: {
+			if (audio != nullptr && audio->hasPendingGaplessBoundaries()) {
+				break;
+			}
 			if (!gPlayProperties.playlist || gPlayProperties.currentTrackNumber >= gPlayProperties.playlist->size()) {
 				break;
 			}
@@ -521,6 +544,11 @@ void AudioPlayer_Init(void) {
 		// just use default-values
 	}
 
+	AudioPlayer_GaplessEventQueue = xQueueCreate(32, sizeof(AudioPlayerGaplessEvent));
+	if (AudioPlayer_GaplessEventQueue == nullptr) {
+		Log_Println("gapless event queue allocation failed", LOGLEVEL_ERROR);
+	}
+	audio->configureGapless(48000, 2);
 	audio->setPinout(I2S_BCLK, I2S_LRC, I2S_DOUT);
 
 	// must be called after setPinout() to take effect
@@ -543,6 +571,15 @@ void AudioPlayer_Init(void) {
 
 	audio->setAudioTaskCore(1);
 	audio->audio_info_callback = Audio_InfoCallback;
+	audio->gapless_event_callback = [](Audio::GaplessEvent type, uint32_t cookie) {
+		if (AudioPlayer_GaplessEventQueue == nullptr) {
+			return;
+		}
+		const AudioPlayerGaplessEvent event {type, cookie};
+		if (xQueueSend(AudioPlayer_GaplessEventQueue, &event, 0) != pdTRUE) {
+			AudioPlayer_GaplessEventOverflow.store(true, std::memory_order_release);
+		}
+	};
 }
 
 void AudioPlayer_Exit(void) {
@@ -574,11 +611,184 @@ static uint32_t lastPlayingTimestamp = 0;
 static uint32_t AudioPlayer_lastCheckpointTimestamp = 0; // millis() of the last periodic play-position checkpoint
 static uint32_t AudioPlayer_lastCheckpointPos = 0; // last checkpointed play-position (seconds) for dedup
 
+static void AudioPlayer_ResetGaplessEvents(void) {
+	if (AudioPlayer_GaplessEventQueue != nullptr) {
+		xQueueReset(AudioPlayer_GaplessEventQueue);
+	}
+	AudioPlayer_GaplessEventOverflow.store(false, std::memory_order_release);
+	AudioPlayer_GaplessRestartCurrent = false;
+	AudioPlayer_GaplessNvsPending = false;
+}
+
+static uint32_t AudioPlayer_AudibleCurrentTime(void) {
+	if (audio == nullptr) {
+		return 0;
+	}
+	if (audio->hasPendingGaplessBoundaries()) {
+		return AudioPlayer_CurrentTime;
+	}
+	const uint32_t decoderTime = audio->getAudioCurrentTime();
+	const uint32_t buffered = audio->getGaplessBufferedSeconds();
+	return decoderTime > buffered ? decoderTime - buffered : 0;
+}
+
+static void AudioPlayer_UpdateTrackMetadata(void) {
+	if (gPlayProperties.playlist == nullptr || gPlayProperties.currentTrackNumber >= gPlayProperties.playlist->size()) {
+		return;
+	}
+	const char *title = gPlayProperties.playlist->at(gPlayProperties.currentTrackNumber);
+	if (gPlayProperties.isWebstream) {
+		title = "Webradio";
+	}
+	if (gPlayProperties.playlist->size() > 1) {
+		Audio_setTitle("(%u/%u): %s", gPlayProperties.currentTrackNumber + 1, gPlayProperties.playlist->size(), title);
+	} else {
+		Audio_setTitle("%s", title);
+	}
+	AudioPlayer_ClearCover();
+	Log_Printf(LOGLEVEL_NOTICE, currentlyPlaying, gPlayProperties.playlist->at(gPlayProperties.currentTrackNumber), (gPlayProperties.currentTrackNumber + 1), gPlayProperties.playlist->size());
+}
+
+static bool AudioPlayer_GaplessSeekTo(const uint32_t target) {
+	if (!AudioPlayer_GaplessPlaylistActive || audio == nullptr) {
+		return false;
+	}
+	audio->clearGaplessQueue();
+	if (!audio->hasPendingGaplessBoundaries()) {
+		return false;
+	}
+	AudioPlayer_ResetGaplessEvents();
+	gPlayProperties.startAtFilePos = target;
+	AudioPlayer_GaplessRestartCurrent = true;
+	audio->stopSong();
+	gPlayProperties.trackFinished = true;
+	return true;
+}
+
+static void AudioPlayer_HandleGaplessEvents(void) {
+	if (AudioPlayer_GaplessNvsPending && millis() - AudioPlayer_GaplessNvsTimestamp >= 5000 && audio != nullptr && !audio->hasPendingGaplessBoundaries()) {
+		AudioPlayer_GaplessNvsPending = false;
+		if (AudioPlayer_GaplessPlaylistActive && AudioPlayer_GaplessNvsTrack == gPlayProperties.currentTrackNumber) {
+			AudioPlayer_NvsRfidWriteWrapper(gPlayProperties.playRfidTag, AudioPlayer_AudibleCurrentTime(), gPlayProperties.playMode, gPlayProperties.currentTrackNumber);
+		}
+	}
+
+	if (AudioPlayer_GaplessEventOverflow.exchange(false, std::memory_order_acq_rel)) {
+		Log_Println("gapless event queue overflow; stopping playback", LOGLEVEL_ERROR);
+		AudioPlayer_ResetGaplessEvents();
+		AudioPlayer_GaplessPlaylistActive = false;
+		if (audio != nullptr) {
+			audio->stopSong();
+		}
+		gPlayProperties.playlistFinished = true;
+		gPlayProperties.playMode = NO_PLAYLIST;
+		Audio_setTitle(noPlaylist);
+		AudioPlayer_ClearCover();
+		return;
+	}
+
+	AudioPlayerGaplessEvent event {};
+	while (AudioPlayer_GaplessEventQueue != nullptr && xQueueReceive(AudioPlayer_GaplessEventQueue, &event, 0) == pdTRUE) {
+		if (!AudioPlayer_GaplessPlaylistActive || audio == nullptr || gPlayProperties.playlist == nullptr || event.cookie >= gPlayProperties.playlist->size()) {
+			continue;
+		}
+		if (event.type == Audio::GaplessEvent::Prefetch) {
+			const bool modifierActive = gPlayProperties.repeatCurrentTrack || gPlayProperties.sleepAfterCurrentTrack || gPlayProperties.playUntilTrackNumber > 0 || gPlayProperties.timeReleaseActive;
+			if (modifierActive) {
+				audio->clearGaplessQueue();
+				if (!audio->hasPendingGaplessBoundaries()) {
+					AudioPlayer_GaplessPlaylistActive = false;
+				}
+				continue;
+			}
+			if (event.cookie + 1 >= gPlayProperties.playlist->size()) {
+				continue;
+			}
+			const char *nextTrack = gPlayProperties.playlist->at(event.cookie + 1);
+			if (strncmp("http", nextTrack, 4) == 0) {
+				continue;
+			}
+			const String path = gFSystem.rawPath(nextTrack);
+			if (!audio->queueGaplessFile(gFSystem, path.c_str(), event.cookie + 1)) {
+				Log_Printf(LOGLEVEL_NOTICE, "gapless prefetch failed for track %u", event.cookie + 2);
+			}
+			continue;
+		}
+
+		if (event.cookie != gPlayProperties.currentTrackNumber + 1) {
+			Log_Printf(LOGLEVEL_ERROR, "unexpected gapless boundary %u at track %u", event.cookie, gPlayProperties.currentTrackNumber);
+			AudioPlayer_ResetGaplessEvents();
+			AudioPlayer_GaplessPlaylistActive = false;
+			audio->stopSong();
+			gPlayProperties.trackFinished = true;
+			continue;
+		}
+		if (gPlayProperties.repeatCurrentTrack || gPlayProperties.sleepAfterCurrentTrack) {
+			AudioPlayer_ResetGaplessEvents();
+			AudioPlayer_GaplessPlaylistActive = false;
+			audio->stopSong();
+			gPlayProperties.trackFinished = true;
+			continue;
+		}
+
+		gPlayProperties.currentTrackNumber = event.cookie;
+		gPlayProperties.startAtFilePos = 0;
+		AudioPlayer_resumeSeekPendingSecs = 0;
+		AudioPlayer_AudiobookTrackEofTimestamp = 0;
+		AudioPlayer_lastCheckpointTimestamp = millis();
+		AudioPlayer_lastCheckpointPos = 0;
+		AudioPlayer_SeekPreviewCancel();
+		gPlayProperties.currentRelPos = 0;
+		gPlayProperties.playlistFinished = false;
+		AudioPlayer_CurrentTime = 0;
+		AudioPlayer_FileDuration = audio->getAudioFileDuration();
+		gPlayProperties.audioFileDuration = AudioPlayer_FileDuration;
+		const uint32_t starvations = audio->getGaplessStarvations();
+		if (starvations != AudioPlayer_GaplessLastStarvations) {
+			Log_Printf(LOGLEVEL_ERROR, "gapless PCM starvation before track %u: %u total", event.cookie + 1, starvations);
+			AudioPlayer_GaplessLastStarvations = starvations;
+		}
+
+		if (gPlayProperties.playUntilTrackNumber == gPlayProperties.currentTrackNumber && gPlayProperties.playUntilTrackNumber > 0) {
+			if (gPlayProperties.saveLastPlayPosition) {
+				AudioPlayer_NvsRfidWriteWrapper(gPlayProperties.playRfidTag, 0, gPlayProperties.playMode, 0);
+			}
+			AudioPlayer_GaplessPlaylistActive = false;
+			audio->stopSong();
+			gPlayProperties.playlistFinished = true;
+			gPlayProperties.playMode = NO_PLAYLIST;
+			System_RequestSleep();
+			continue;
+		}
+		if (gPlayProperties.timeReleaseActive && gPlayProperties.currentTrackNumber > gPlayProperties.timeReleaseMaxTrack) {
+			gPlayProperties.currentTrackNumber = 0;
+			AudioPlayer_GaplessPlaylistActive = false;
+			audio->stopSong();
+			gPlayProperties.playlistFinished = true;
+			gPlayProperties.playMode = NO_PLAYLIST;
+			Audio_setTitle(noPlaylist);
+			AudioPlayer_ClearCover();
+			continue;
+		}
+
+		if (gPlayProperties.currentTrackNumber) {
+			Led_Indicate(LedIndicatorType::PlaylistProgress);
+		}
+		AudioPlayer_UpdateTrackMetadata();
+		if (gPlayProperties.saveLastPlayPosition) {
+			AudioPlayer_GaplessNvsPending = true;
+			AudioPlayer_GaplessNvsTimestamp = millis();
+			AudioPlayer_GaplessNvsTrack = gPlayProperties.currentTrackNumber;
+		}
+	}
+}
+
 void AudioPlayer_Cyclic(void) {
 	if (AudioPlayer_UploadActive) {
 		return;
 	}
 
+	AudioPlayer_HandleGaplessEvents();
 	AudioPlayer_HeadphoneVolumeManager();
 	if ((millis() - lastPlayingTimestamp >= 1000) && gPlayProperties.playMode != NO_PLAYLIST && gPlayProperties.playMode != BUSY && !gPlayProperties.pausePlay) {
 		// audio is playing, update the playtime since start
@@ -594,9 +804,9 @@ void AudioPlayer_Cyclic(void) {
 		// which already checkpoint at every track boundary -- don't needlessly wear the NVS flash.
 		constexpr uint32_t checkpointMinDurationSecs = 300; // below 5 min, per-track boundary saves suffice
 		if (gPlayProperties.savePosIntervalSecs > 0 && gPlayProperties.saveLastPlayPosition && !gPlayProperties.isWebstream
-			&& audio != nullptr && audio->getAudioFileDuration() >= checkpointMinDurationSecs
+			&& audio != nullptr && !audio->hasPendingGaplessBoundaries() && AudioPlayer_FileDuration >= checkpointMinDurationSecs
 			&& (millis() - AudioPlayer_lastCheckpointTimestamp >= (uint32_t) gPlayProperties.savePosIntervalSecs * 1000)) {
-			uint32_t checkpointPos = audio->getAudioCurrentTime();
+			uint32_t checkpointPos = AudioPlayer_AudibleCurrentTime();
 			if (checkpointPos != AudioPlayer_lastCheckpointPos) { // dedup: skip if position hasn't advanced (e.g. stalled)
 				AudioPlayer_NvsRfidWriteWrapper(gPlayProperties.playRfidTag, checkpointPos, gPlayProperties.playMode, gPlayProperties.currentTrackNumber);
 				AudioPlayer_lastCheckpointPos = checkpointPos;
@@ -607,6 +817,10 @@ void AudioPlayer_Cyclic(void) {
 
 	// Actual loop stuff
 	AudioPlayer_Loop();
+	if (gPlayProperties.playlistFinished || gPlayProperties.playMode == NO_PLAYLIST) {
+		AudioPlayer_GaplessPlaylistActive = false;
+		AudioPlayer_GaplessNvsPending = false;
+	}
 }
 
 // Wrapper-function to reverse detection of connected headphones.
@@ -781,7 +995,11 @@ bool AudioPlayer_PlayAnnouncement(const char *path) {
 		return false;
 	}
 
-	AudioPlayer_announcementResumePos = audio->stopSong(); // stops the decoder and yields the position
+	AudioPlayer_GaplessPlaylistActive = false;
+	AudioPlayer_GaplessNextPlaylistActive = false;
+	AudioPlayer_ResetGaplessEvents();
+	AudioPlayer_announcementResumePos = AudioPlayer_AudibleCurrentTime();
+	audio->stopSong();
 	AudioPlayer_announcementStartedAt = millis();
 	gPlayProperties.announcementActive = true;
 
@@ -878,17 +1096,17 @@ void AudioPlayer_HeadphoneVolumeManager(void) {
 void AudioPlayer_Loop() {
 	// Update playtime stats every 250 ms. Frozen while an announcement runs, so the web interface keeps
 	// showing the interrupted track's position instead of the announcement's.
-	if (!gPlayProperties.announcementActive && (millis() - AudioPlayer_LastPlaytimeStatsTimestamp) > 250) {
+	if (!gPlayProperties.announcementActive && !audio->hasPendingGaplessBoundaries() && (millis() - AudioPlayer_LastPlaytimeStatsTimestamp) > 250) {
 		AudioPlayer_LastPlaytimeStatsTimestamp = millis();
 		// Update current playtime and duration
-		AudioPlayer_CurrentTime = audio->getAudioCurrentTime();
+		AudioPlayer_CurrentTime = AudioPlayer_AudibleCurrentTime();
 		AudioPlayer_FileDuration = audio->getAudioFileDuration();
 		// Calculate relative position in file (for trackprogress neopixel & web-ui)
 		gPlayProperties.audioFileDuration = AudioPlayer_FileDuration;
 		if (!gPlayProperties.playlistFinished && AudioPlayer_FileDuration > 0) {
 			// for local files and web files with known size
 			if (!gPlayProperties.pausePlay && (gPlayProperties.seekmode != SEEK_POS_PERCENT)) { // To progress necessary when paused
-				gPlayProperties.currentRelPos = ((float) audio->getAudioCurrentTime() / audio->getAudioFileDuration()) * 100.0f;
+				gPlayProperties.currentRelPos = ((float) AudioPlayer_CurrentTime / AudioPlayer_FileDuration) * 100.0f;
 			}
 		} else {
 			if (gPlayProperties.isWebstream && (System_GetOperationMode() != OPMODE_BLUETOOTH_SINK) && (audio->getInBufferSize() > 0)) {
@@ -908,13 +1126,19 @@ void AudioPlayer_Loop() {
 
 	if (newPlayListAvailable || gPlayProperties.trackFinished || trackCommand != NO_ACTION) {
 		bool deferAudiobookPositionSave = false;
+		if (trackCommand != NO_ACTION && trackCommand != PAUSEPLAY) {
+			AudioPlayer_ResetGaplessEvents();
+		}
 		if (newPlayListAvailable) {
 			newPlayListAvailable = false;
+			AudioPlayer_ResetGaplessEvents();
 			// A freshly tapped card supersedes a running announcement: there is no longer anything to
 			// return to, so drop it without restoring.
 			gPlayProperties.announcementActive = false;
 			AudioPlayer_AudiobookTrackEofTimestamp = 0;
 			audio->stopSong();
+			AudioPlayer_GaplessPlaylistActive = AudioPlayer_GaplessNextPlaylistActive;
+			AudioPlayer_GaplessNextPlaylistActive = false;
 
 			// destroy the old playlist and assign the new one
 			freePlaylist(gPlayProperties.playlist);
@@ -961,8 +1185,8 @@ void AudioPlayer_Loop() {
 			// For an AUDIOBOOK/AUDIOBOOK_RECURSIVE transition, start the next file before the synchronous NVS
 			// write. Other playmodes (including AUDIOBOOK_LOOP) keep their exact existing order.
 			deferAudiobookPositionSave = (gPlayProperties.playMode == AUDIOBOOK || gPlayProperties.playMode == AUDIOBOOK_RECURSIVE) && gPlayProperties.saveLastPlayPosition
-				&& !gPlayProperties.repeatCurrentTrack && gPlayProperties.currentTrackNumber + 1 < gPlayProperties.playlist->size();
-			if (gPlayProperties.saveLastPlayPosition && !deferAudiobookPositionSave) { // Don't save for AUDIOBOOK_LOOP because not necessary
+				&& !gPlayProperties.repeatCurrentTrack && !AudioPlayer_GaplessRestartCurrent && gPlayProperties.currentTrackNumber + 1 < gPlayProperties.playlist->size();
+			if (gPlayProperties.saveLastPlayPosition && !deferAudiobookPositionSave && !AudioPlayer_GaplessRestartCurrent) { // Don't save for AUDIOBOOK_LOOP because not necessary
 				if (gPlayProperties.currentTrackNumber + 1 < gPlayProperties.playlist->size()) {
 					// Only save if there's another track, otherwise it will be saved at end of playlist anyway
 					AudioPlayer_NvsRfidWriteWrapper(gPlayProperties.playRfidTag, 0, gPlayProperties.playMode, gPlayProperties.currentTrackNumber + 1);
@@ -978,7 +1202,9 @@ void AudioPlayer_Loop() {
 				System_RequestSleep();
 				return; // TODO-> check if this is necessary or if we need a flag here
 			}
-			if (!gPlayProperties.repeatCurrentTrack) { // If endless-loop requested, track-number will not be incremented
+			if (AudioPlayer_GaplessRestartCurrent) {
+				AudioPlayer_GaplessRestartCurrent = false;
+			} else if (!gPlayProperties.repeatCurrentTrack) { // If endless-loop requested, track-number will not be incremented
 				gPlayProperties.currentTrackNumber++;
 			} else {
 				Log_Println(repeatTrackDueToPlaymode, LOGLEVEL_INFO);
@@ -998,6 +1224,7 @@ void AudioPlayer_Loop() {
 		   (stop, start, next track, prev. track, last track, first track...) */
 		switch (trackCommand) {
 			case STOP:
+				AudioPlayer_GaplessPlaylistActive = false;
 				audio->stopSong();
 				trackCommand = NO_ACTION;
 				Log_Println(cmndStop, LOGLEVEL_INFO);
@@ -1029,8 +1256,9 @@ void AudioPlayer_Loop() {
 #endif
 				}
 				if (gPlayProperties.saveLastPlayPosition && !gPlayProperties.pausePlay) {
-					Log_Printf(LOGLEVEL_INFO, trackPausedAtPos, audio->getAudioCurrentTime(), audio->getAudioFileDuration());
-					AudioPlayer_NvsRfidWriteWrapper(gPlayProperties.playRfidTag, audio->getAudioCurrentTime(), gPlayProperties.playMode, gPlayProperties.currentTrackNumber);
+					const uint32_t audibleTime = AudioPlayer_AudibleCurrentTime();
+					Log_Printf(LOGLEVEL_INFO, trackPausedAtPos, audibleTime, AudioPlayer_FileDuration);
+					AudioPlayer_NvsRfidWriteWrapper(gPlayProperties.playRfidTag, audibleTime, gPlayProperties.playMode, gPlayProperties.currentTrackNumber);
 				}
 				gPlayProperties.pausePlay = !gPlayProperties.pausePlay;
 
@@ -1106,7 +1334,7 @@ void AudioPlayer_Loop() {
 					}
 				} else {
 					if (gPlayProperties.currentTrackNumber > 0 || gPlayProperties.repeatPlaylist) {
-						if (audio->getAudioCurrentTime() < 5) { // play previous track when current track time is small, else play current track again
+						if (AudioPlayer_AudibleCurrentTime() < 5) { // play previous track when current track time is small, else play current track again
 							if (gPlayProperties.currentTrackNumber == 0 && gPlayProperties.repeatPlaylist) {
 								gPlayProperties.currentTrackNumber = gPlayProperties.playlist->size() - 1; // Go back to last track in loop-mode when first track is played
 							} else {
@@ -1322,7 +1550,20 @@ void AudioPlayer_Loop() {
 				gPlayProperties.startAtFilePos = 0;
 			}
 			String pathToTrack = gFSystem.rawPath(gPlayProperties.playlist->at(gPlayProperties.currentTrackNumber));
-			audioReturnCode = audio->connecttoFS(gFSystem, pathToTrack.c_str(), fileStartTime);
+			const bool gaplessTrack = AudioPlayer_GaplessPlaylistActive && !gPlayProperties.repeatCurrentTrack && !gPlayProperties.sleepAfterCurrentTrack
+				&& gPlayProperties.playUntilTrackNumber == 0 && !gPlayProperties.timeReleaseActive;
+			if (gaplessTrack) {
+				AudioPlayer_GaplessLastStarvations = 0;
+				audioReturnCode = audio->connecttoFSGapless(gFSystem, pathToTrack.c_str(), gPlayProperties.currentTrackNumber, fileStartTime);
+				if (!audioReturnCode) {
+					Log_Println("gapless connect failed; using normal local playback", LOGLEVEL_NOTICE);
+					AudioPlayer_GaplessPlaylistActive = false;
+					audioReturnCode = audio->connecttoFS(gFSystem, pathToTrack.c_str(), fileStartTime);
+				}
+			} else {
+				AudioPlayer_GaplessPlaylistActive = false;
+				audioReturnCode = audio->connecttoFS(gFSystem, pathToTrack.c_str(), fileStartTime);
+			}
 			if (!audioReturnCode) { // most likely cause: file/folder removed since playlist generation
 				Log_Printf(LOGLEVEL_ERROR, dirOrFileDoesNotExist, gPlayProperties.playlist->at(gPlayProperties.currentTrackNumber));
 			}
@@ -1359,17 +1600,7 @@ void AudioPlayer_Loop() {
 			if (gPlayProperties.currentTrackNumber) {
 				Led_Indicate(LedIndicatorType::PlaylistProgress);
 			}
-			const char *title = gPlayProperties.playlist->at(gPlayProperties.currentTrackNumber);
-			if (gPlayProperties.isWebstream) {
-				title = "Webradio";
-			}
-			if (gPlayProperties.playlist->size() > 1) {
-				Audio_setTitle("(%u/%u): %s", gPlayProperties.currentTrackNumber + 1, gPlayProperties.playlist->size(), title);
-			} else {
-				Audio_setTitle("%s", title);
-			}
-			AudioPlayer_ClearCover();
-			Log_Printf(LOGLEVEL_NOTICE, currentlyPlaying, gPlayProperties.playlist->at(gPlayProperties.currentTrackNumber), (gPlayProperties.currentTrackNumber + 1), gPlayProperties.playlist->size());
+			AudioPlayer_UpdateTrackMetadata();
 			gPlayProperties.playlistFinished = false;
 		}
 	}
@@ -1379,6 +1610,13 @@ void AudioPlayer_Loop() {
 	// consumed once per iteration, so rapid repeats were lost).
 	const int16_t seekOffset = AudioPlayer_PendingSeekSeconds.exchange(0, std::memory_order_relaxed);
 	if (seekOffset != 0) {
+		int32_t target = std::max<int32_t>(0, static_cast<int32_t>(AudioPlayer_AudibleCurrentTime()) + seekOffset);
+		if (AudioPlayer_FileDuration > 0) {
+			target = std::min<int32_t>(target, AudioPlayer_FileDuration - 1);
+		}
+		if (AudioPlayer_GaplessSeekTo(static_cast<uint32_t>(target))) {
+			return;
+		}
 		if (audio->setTimeOffset(seekOffset)) {
 			Log_Printf(LOGLEVEL_NOTICE, (seekOffset > 0) ? secondsJumpForward : secondsJumpBackward, abs(seekOffset));
 		}
@@ -1396,18 +1634,26 @@ void AudioPlayer_Loop() {
 	// Handle seekmodes
 	if (gPlayProperties.seekmode != SEEK_NORMAL) {
 		if ((gPlayProperties.seekmode == SEEK_POS_PERCENT) && (gPlayProperties.currentRelPos >= 0) && (gPlayProperties.currentRelPos < 100)) {
-			uint32_t newFileTime = uint32_t((gPlayProperties.currentRelPos / 100.0f) * audio->getAudioFileDuration());
+			uint32_t newFileTime = uint32_t((gPlayProperties.currentRelPos / 100.0f) * AudioPlayer_FileDuration);
+			gPlayProperties.seekmode = SEEK_NORMAL;
+			if (AudioPlayer_GaplessSeekTo(newFileTime)) {
+				return;
+			}
 			if (audio->setAudioPlayTime(newFileTime)) {
-				Log_Printf(LOGLEVEL_NOTICE, JumpToPosition, newFileTime, audio->getAudioFileDuration());
+				Log_Printf(LOGLEVEL_NOTICE, JumpToPosition, newFileTime, AudioPlayer_FileDuration);
 			} else {
 				System_IndicateError();
 			}
+		} else {
+			gPlayProperties.seekmode = SEEK_NORMAL;
 		}
-		gPlayProperties.seekmode = SEEK_NORMAL;
 	}
 
 	// Handle IP-announcement
 	if (gPlayProperties.tellMode == TTS_IP_ADDRESS) {
+		AudioPlayer_GaplessPlaylistActive = false;
+		AudioPlayer_GaplessNextPlaylistActive = false;
+		AudioPlayer_ResetGaplessEvents();
 		gPlayProperties.tellMode = TTS_NONE;
 		String ipText = Wlan_GetIpAddress();
 		bool speechOk;
@@ -1432,6 +1678,9 @@ void AudioPlayer_Loop() {
 
 	// Handle time-announcement
 	if (gPlayProperties.tellMode == TTS_CURRENT_TIME) {
+		AudioPlayer_GaplessPlaylistActive = false;
+		AudioPlayer_GaplessNextPlaylistActive = false;
+		AudioPlayer_ResetGaplessEvents();
 		gPlayProperties.tellMode = TTS_NONE;
 		struct tm timeinfo;
 		getLocalTime(&timeinfo);
@@ -1823,6 +2072,11 @@ bool AudioPlayer_SetPlaylist(const char *_itemToPlay, const uint32_t _lastPlayPo
 
 	if (!error) {
 		gPlayProperties.playMode = _playMode;
+		AudioPlayer_GaplessPlaylistActive = false;
+		AudioPlayer_ResetGaplessEvents();
+		AudioPlayer_GaplessNextPlaylistActive = AudioPlayer_GaplessEventQueue != nullptr && System_GetOperationMode() == OPMODE_NORMAL
+			&& (_playMode == AUDIOBOOK || _playMode == AUDIOBOOK_RECURSIVE) && list->size() > 1 && !gPlayProperties.repeatCurrentTrack
+			&& !gPlayProperties.sleepAfterCurrentTrack && !gPlayProperties.sleepAfterPlaylist && gPlayProperties.playUntilTrackNumber == 0 && !gPlayProperties.timeReleaseActive;
 		newPlayListAvailable = true;
 		newPlayList = list;
 		return true;
