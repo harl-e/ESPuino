@@ -8,6 +8,8 @@
 #include "audiolib_structs.hpp"
 #include "esp_arduino_version.h"
 #include "esp_dsp.h"
+#include "gapless_marker_queue.h"
+#include "gapless_metadata.h"
 #include "psram_unique_ptr.hpp"
 #include <Arduino.h>
 #include <FFat.h>
@@ -92,6 +94,8 @@ class AudioBuffer {
     // ------------------------------------------------------------
 
     void   setMaxBlocksize(size_t size);
+	bool setBufsize(size_t mainSize, size_t reserveSize);
+	bool reinit(size_t mainSize, size_t reserveSize);
     size_t getMaxBlockSize() const;
     size_t getBufsize() const;
 
@@ -190,6 +194,7 @@ class RingBuffer {
     void          setBufsize(size_t size);
     size_t        getBufsize() const;
     size_t        init();
+    size_t        reinit(size_t size);
     bool          isInitialized() { return m_init; };
     void          clear();
     void          reset();
@@ -204,16 +209,22 @@ class RingBuffer {
     size_t        write(const int32_t* src, size_t words);
     size_t        read(int32_t* dst, size_t words);
     size_t        peek(int32_t* dst, size_t words);
+	bool pushMarker(uint32_t cookie, size_t skipBefore);
+	void clearMarkers();
+	size_t wordsToNextMarker() const;
+	bool processMarker(uint32_t &cookie, bool allowEmpty);
+	bool hasMarkers() const { return !m_markers.empty(); }
     inline size_t advanceIndex(size_t index, size_t words) const;
     void          showStatus();
 
   private:
     ps_ptr<int32_t>      m_buffer;
     size_t               m_bufSize = 0;
-    size_t               m_readIndex = 0;
-    size_t               m_writeIndex = 0;
-    size_t               m_used = 0;
+	std::atomic<size_t> m_readIndex {0};
+	std::atomic<size_t> m_writeIndex {0};
+	std::atomic<size_t> m_used {0};
     bool                 m_init = false;
+	GaplessMarkerQueue<> m_markers;
     mutable ps_ptr<char> m_log;
 };
 
@@ -280,6 +291,11 @@ class Audio {
         std::vector<uint32_t> vec2 = {};
     } msg_t;
     inline static std::function<void(msg_t i)> audio_info_callback;
+	enum class GaplessEvent : uint8_t {
+		Prefetch,
+		Boundary
+	};
+	std::function<void(GaplessEvent event, uint32_t cookie)> gapless_event_callback;
     using VolumeCurveFn = std::function<float(float t)>;
     // -------------------------------------------------------------------
     typedef enum : uint32_t { SR_ORIGIN = 0, SR_44100 = 44100, SR_48000 = 48000 } OutputSR_t;
@@ -289,6 +305,13 @@ class Audio {
     bool             connecttohost(const char* host, const char* user = nullptr, const char* pwd = nullptr);
     bool             connecttospeech(const char* speech, const char* lang);
     bool             connecttoFS(fs::FS& fs, const char* path, int32_t fileStartTime = -1);
+	void configureGapless(uint32_t outputSampleRate = 48000, uint32_t pcmBufferSeconds = 2);
+	bool connecttoFSGapless(fs::FS &fs, const char *path, uint32_t cookie, int32_t fileStartTime = -1);
+	bool queueGaplessFile(fs::FS &fs, const char *path, uint32_t cookie);
+	void clearGaplessQueue();
+	bool hasPendingGaplessBoundaries() const;
+	uint32_t getGaplessBufferedSeconds() const;
+	uint32_t getGaplessStarvations() const;
     void             setConnectionTimeout(uint16_t timeout_ms, uint16_t timeout_ms_ssl);
     bool             setAudioPlayTime(uint16_t sec);
     bool             setTimeOffset(int sec);
@@ -345,7 +368,14 @@ class Audio {
     void                      destroy_decoder();
     void                      latinToUTF8(ps_ptr<char>& buff, bool UTF8check = true);
     void                      htmlToUTF8(char* str);
-    void                      setDefaults(); // free buffers and set defaults
+	bool setDefaults(bool preserveGaplessPcm = false, bool gaplessConnect = false);
+	bool openLocalFile(fs::FS &fs, const char *path, int32_t fileStartTime, bool preserveGaplessPcm, bool gaplessConnect = false);
+	bool startGaplessNext();
+	size_t calculateGaplessPaddingWords() const;
+	void notifyGaplessPrefetch();
+	void handleGaplessBoundaries();
+	void resetGaplessPlayback();
+	bool resizeBuffers(size_t inputMainSize, size_t inputReserveSize, size_t pcmWords);
     int32_t                   audioFileRead();
     int32_t                   audioFileRead(uint16_t timeout_ms);
     int32_t                   audioFileRead(uint8_t* buff, size_t len);
@@ -533,6 +563,8 @@ class Audio {
     std::atomic<uint32_t> m_dmaFreeDesc = 0;
 
   private:
+	  std::mutex m_gaplessMutex;
+
     File                m_audiofile;
     NetworkClient       client;
     NetworkClientSecure clientsecure;
@@ -669,6 +701,29 @@ class Audio {
     uint32_t   m_audioDataStart = 0;    // in bytes
     uint16_t   m_fading_counter = 0;    // fade VU and Spectrum
     OutputSR_t m_output_sr = SR_ORIGIN; // output samplerate
+	uint32_t m_gaplessOutputSampleRate = 48000;
+	size_t m_gaplessPcmBufferWords = 0;
+	uint32_t m_gaplessCurrentCookie = 0;
+	uint32_t m_gaplessNextCookie = 0;
+	fs::FS *m_gaplessNextFs = nullptr;
+	ps_ptr<char> m_gaplessNextPath;
+	bool m_gaplessConfigured = false;
+	bool m_gaplessEnabled = false;
+	std::atomic<bool> m_gaplessHandoffActive {false};
+	bool m_gaplessNextQueued = false;
+	bool m_gaplessPrefetchNotified = false;
+	uint32_t m_codecDelaySamples = 0;
+	uint32_t m_codecPaddingSamples = 0;
+	uint32_t m_gaplessDelayRemaining = 0;
+	int64_t m_codecEditListMediaTime = -1;
+	std::atomic<uint32_t> m_gaplessStarvations {0};
+	std::atomic<bool> m_gaplessStarvationLatched {false};
+	bool m_codecDelayValid = false;
+	bool m_codecPaddingValid = false;
+	bool m_codecEditListValid = false;
+	bool m_gaplessTrimInitialized = false;
+	bool m_gaplessTrimInitialDelay = false;
+	bool m_gaplessFinalMarkerPushed = false;
     size_t     m_audioDataSize = 0;     //
     size_t     m_ibuffSize = 0;         // log buffer size for audio_info()
     size_t     m_i2s_bytesWritten = 0;  // set in i2s_write() but not used

@@ -132,6 +132,38 @@ void AudioBuffer::setMaxBlocksize(size_t size) {
     m_maxBlockSize = size;
 }
 
+bool AudioBuffer::setBufsize(size_t mainSize, size_t reserveSize) {
+	if (m_initialized || mainSize == 0 || reserveSize == 0) {
+		return false;
+	}
+	m_mainSize = mainSize;
+	m_reserveSize = reserveSize;
+	m_totalSize = mainSize + reserveSize;
+	return true;
+}
+
+bool AudioBuffer::reinit(size_t mainSize, size_t reserveSize) {
+	if (mainSize == 0 || reserveSize == 0) {
+		return false;
+	}
+	m_buffer.reset();
+	if (m_mutex) {
+		vSemaphoreDelete(m_mutex);
+		m_mutex = nullptr;
+	}
+	m_initialized = false;
+	m_bufferBegin = nullptr;
+	m_mainEnd = nullptr;
+	m_bufferEnd = nullptr;
+	m_readPtr = nullptr;
+	m_writePtr = nullptr;
+	m_readSpace = 0;
+	m_writeSpace = 0;
+	m_isEmpty = true;
+	m_isFull = false;
+	return setBufsize(mainSize, reserveSize) && init() > 0;
+}
+
 size_t AudioBuffer::getMaxBlockSize() const {
     return m_maxBlockSize;
 }
@@ -528,12 +560,66 @@ size_t RingBuffer::init() {
     return m_bufSize;
 }
 //----------------------------------------------------------------------------------------------------------------------------------------------------
+size_t RingBuffer::reinit(size_t size) {
+	if (size == 0) return 0;
+	m_buffer.reset();
+	m_init = false;
+	m_bufSize = size;
+	return init();
+}
+//----------------------------------------------------------------------------------------------------------------------------------------------------
 void RingBuffer::clear() {}
 //----------------------------------------------------------------------------------------------------------------------------------------------------
 void RingBuffer::reset() {
     m_readIndex = 0;
     m_writeIndex = 0;
     m_used = 0;
+	m_markers.reset();
+}
+//----------------------------------------------------------------------------------------------------------------------------------------------------
+bool RingBuffer::pushMarker(uint32_t cookie, size_t skipBefore) {
+	if (!m_init) {
+		return false;
+	}
+	const size_t writeIndex = m_writeIndex.load(std::memory_order_acquire);
+	const size_t readIndex = m_readIndex.load(std::memory_order_acquire);
+	const size_t unread = readIndex == writeIndex ? bufferFilled() : gaplessMarkerDistance(readIndex, writeIndex, m_bufSize);
+	skipBefore = std::min(skipBefore & ~static_cast<size_t>(1), unread);
+	return m_markers.push(writeIndex, cookie, skipBefore);
+}
+//----------------------------------------------------------------------------------------------------------------------------------------------------
+void RingBuffer::clearMarkers() {
+	m_markers.reset();
+}
+//----------------------------------------------------------------------------------------------------------------------------------------------------
+size_t RingBuffer::wordsToNextMarker() const {
+	const size_t filled = bufferFilled();
+	if (m_markers.empty()) {
+		return filled;
+	}
+	const GaplessMarker marker = m_markers.front();
+	const size_t boundary = gaplessMarkerBoundaryIndex(marker, m_bufSize);
+	const size_t distance = gaplessMarkerDistance(m_readIndex.load(std::memory_order_acquire), boundary, m_bufSize);
+	return std::min(distance, filled);
+}
+//----------------------------------------------------------------------------------------------------------------------------------------------------
+bool RingBuffer::processMarker(uint32_t &cookie, bool allowEmpty) {
+	if (m_markers.empty()) {
+		return false;
+	}
+	const GaplessMarker marker = m_markers.front();
+	const size_t readIndex = m_readIndex.load(std::memory_order_acquire);
+	if (gaplessMarkerBoundaryIndex(marker, m_bufSize) != readIndex) {
+		return false;
+	}
+	const size_t filled = bufferFilled();
+	if (!gaplessMarkerCanConsume(marker, filled, allowEmpty)) {
+		return false;
+	}
+	if (marker.skipBefore && !bytesRead(marker.skipBefore)) {
+		return false;
+	}
+	return m_markers.popIf(m_readIndex.load(std::memory_order_acquire), cookie);
 }
 //----------------------------------------------------------------------------------------------------------------------------------------------------
 size_t RingBuffer::freeSpace() const {
@@ -709,7 +795,7 @@ void RingBuffer::showStatus() {
                   "WriteSpace   : {}\n"
                   "ReadIndex    : {}\n"
                   "WriteIndex   : {}\n\n",
-                  m_init, m_bufSize, m_used, freeSpace(), readSpace(), writeSpace(), m_readIndex, m_writeIndex);
+		m_init, m_bufSize, m_used.load(), freeSpace(), readSpace(), writeSpace(), m_readIndex.load(), m_writeIndex.load());
     m_log.print();
 }
 
@@ -764,6 +850,18 @@ void Audio::initInBuff() {
         if (size > 0) { info(*this, evt_info, "inputBufferSize: {} bytes", size - 1); }
     }
 }
+
+bool Audio::resizeBuffers(size_t inputMainSize, size_t inputReserveSize, size_t pcmWords) {
+	const bool wasInitialized = m_f_I2S_init;
+	m_f_I2S_init = false;
+	xSemaphoreTake(mutex_audioTask, portMAX_DELAY);
+	const bool inputOk = InBuff.reinit(inputMainSize, inputReserveSize);
+	const bool pcmOk = SamplesBuff.reinit(pcmWords) > 0;
+	xSemaphoreGive(mutex_audioTask);
+	m_f_I2S_init = wasInitialized;
+	return inputOk && pcmOk;
+}
+
 // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
 esp_err_t Audio::I2Sstart() {
     zeroI2Sbuff();
@@ -791,12 +889,25 @@ void Audio::zeroI2Sbuff() {
     i2s_channel_preload_data(m_i2s_tx_handle, buff, 2, &bytes_loaded);
 }
 // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
-void Audio::setDefaults() {
+bool Audio::setDefaults(bool preserveGaplessPcm, bool gaplessConnect) {
+	if (preserveGaplessPcm) {
+		m_f_lockInBuffer = true;
+		xSemaphoreTake(mutex_audioTaskIsDecoding, portMAX_DELAY);
+		if (m_audiofile) {
+			m_audiofile.close();
+		}
+		destroy_decoder();
+		xSemaphoreGive(mutex_audioTaskIsDecoding);
+		m_f_lockInBuffer = false;
+	} else {
     stopSong();
+	}
     initInBuff(); // initialize InputBuffer if not already done
 
     InBuff.reset();
+	if (!preserveGaplessPcm) {
     SamplesBuff.reset();
+	}
     m_streamTitle.reset();
     m_streamURL.reset();
     m_playlistBuff.reset();
@@ -807,8 +918,11 @@ void Audio::setDefaults() {
 
     m_outBuff.clear();       // Clear OutputBuffer
     m_resamplesBuff.clear(); // Clear ResamplesBuff
+	m_resampler = {};
     m_syltTimeStamp.clear();
+	if (!preserveGaplessPcm) {
     memset(m_audio_items.state_biquad, 0, sizeof(m_audio_items.state_biquad)); // clear biquad history
+	}
 
     m_playlistURL.clear();
     m_playlistURL.shrink_to_fit();
@@ -833,7 +947,9 @@ void Audio::setDefaults() {
     m_f_firstCall = true;             // InitSequence for processWebstream and processLocalFile
     m_pplM3U8.firstCall = true;       // InitSequence for parsePlaylist_M3U8
     m_f_firstPlayCall = true;         // InitSequence for playAudioData
+	if (!preserveGaplessPcm) {
     m_f_firstChunkCall = true;        // InitSequence for playChunk
+	}
     m_f_firstCacheSamplesCall = true; // InitSequence for cacheSamples
     m_f_first_vu_call = true;         // InitSequence for calculateVUlevel
     m_f_first_fft_call = true;        // InitSequence for calculateSpectrum
@@ -887,6 +1003,33 @@ void Audio::setDefaults() {
     m_M4A_sampleRate = 0;
     m_lastGranulePosition = 0;
     m_validSamples = 0;
+	m_codecDelaySamples = 0;
+	m_codecPaddingSamples = 0;
+	m_gaplessDelayRemaining = 0;
+	m_codecEditListMediaTime = -1;
+	m_codecDelayValid = false;
+	m_codecPaddingValid = false;
+	m_codecEditListValid = false;
+	m_gaplessTrimInitialized = false;
+	m_gaplessTrimInitialDelay = false;
+	m_gaplessFinalMarkerPushed = false;
+	if (!preserveGaplessPcm) {
+		m_gaplessStarvationLatched.store(false, std::memory_order_release);
+	}
+	if (preserveGaplessPcm) {
+		reconfigI2S();
+		return true;
+	}
+	const size_t inputMainSize = gaplessConnect ? 256 * 1024 : AudioBuffer::DEFAULT_MAIN_BUFFER_SIZE;
+	const size_t inputReserveSize = gaplessConnect ? 64 * 1024 : AudioBuffer::DEFAULT_RESERVE_BUFFER_SIZE;
+	const size_t pcmWords = gaplessConnect ? m_gaplessPcmBufferWords : 128 * settings.DMA_FRAME_NUM;
+	if (!InBuff.isInitialized() || InBuff.getBufsize() != inputMainSize || !SamplesBuff.isInitialized() || SamplesBuff.getBufsize() != pcmWords) {
+		if (!resizeBuffers(inputMainSize, inputReserveSize, pcmWords)) {
+			AUDIO_LOG_ERROR("audio buffer reinit failed");
+			return false;
+		}
+	}
+	return true;
 }
 // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
 void Audio::setConnectionTimeout(uint16_t timeout_ms, uint16_t timeout_ms_ssl) {
@@ -1394,9 +1537,180 @@ bool Audio::httpRange(uint32_t seek, uint32_t length) {
 }
 // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
 bool Audio::connecttoFS(fs::FS& fs, const char* path, int32_t fileStartTime) {
+	return openLocalFile(fs, path, fileStartTime, false);
+}
 
+void Audio::configureGapless(uint32_t outputSampleRate, uint32_t pcmBufferSeconds) {
+	if (outputSampleRate != 44100 && outputSampleRate != 48000) {
+		outputSampleRate = 48000;
+	}
+	if (pcmBufferSeconds == 0) {
+		pcmBufferSeconds = 2;
+	}
+	const size_t dmaFrames = settings.DMA_FRAME_NUM;
+	size_t frames = static_cast<size_t>(outputSampleRate) * pcmBufferSeconds;
+	frames = ((frames + dmaFrames - 1) / dmaFrames) * dmaFrames;
+	m_gaplessOutputSampleRate = outputSampleRate;
+	m_gaplessPcmBufferWords = frames * 2;
+	m_gaplessConfigured = true;
+}
+
+bool Audio::connecttoFSGapless(fs::FS &fs, const char *path, uint32_t cookie, int32_t fileStartTime) {
+	if (!m_gaplessConfigured) {
+		configureGapless();
+	}
+	if (!m_gaplessConfigured) {
+		return false;
+	}
+	if (!openLocalFile(fs, path, fileStartTime, false, true)) {
+		return false;
+	}
+	m_output_sr = m_gaplessOutputSampleRate == 44100 ? SR_44100 : SR_48000;
+	m_gaplessCurrentCookie = cookie;
+	m_gaplessPrefetchNotified = false;
+	m_gaplessStarvations.store(0, std::memory_order_release);
+	m_gaplessStarvationLatched.store(false, std::memory_order_release);
+	m_i2s_items.sampleRate = m_gaplessOutputSampleRate;
+	reconfigI2S();
+	IIR_calculateCoefficients();
+	m_gaplessEnabled = true;
+	return true;
+}
+
+bool Audio::queueGaplessFile(fs::FS &fs, const char *path, uint32_t cookie) {
+	if (!m_gaplessEnabled || m_gaplessNextQueued || !path) {
+		return false;
+	}
+	ps_ptr<char> gaplessPath;
+	gaplessPath.copy_from(path);
+	gaplessPath.trim();
+	const bool supported = gaplessPath.ends_with_icase(".mp3") || gaplessPath.ends_with_icase(".m4a") || gaplessPath.ends_with_icase(".aac") || gaplessPath.ends_with_icase(".wav") || gaplessPath.ends_with_icase(".flac") || gaplessPath.ends_with_icase(".opus") || gaplessPath.ends_with_icase(".ogg") || gaplessPath.ends_with_icase(".oga");
+	if (!supported) {
+		return false;
+	}
+	if (!gaplessPath.starts_with("/")) {
+		gaplessPath.insert("/", 0);
+	}
+	if (!fs.exists(gaplessPath.get())) {
+		return false;
+	}
+	m_gaplessNextPath.assign(gaplessPath.get());
+	m_gaplessNextFs = &fs;
+	m_gaplessNextCookie = cookie;
+	m_gaplessNextQueued = true;
+	return true;
+}
+
+void Audio::clearGaplessQueue() {
+	m_gaplessNextQueued = false;
+	m_gaplessNextFs = nullptr;
+	m_gaplessNextCookie = 0;
+	m_gaplessNextPath.reset();
+}
+
+bool Audio::hasPendingGaplessBoundaries() const {
+	return SamplesBuff.hasMarkers();
+}
+
+uint32_t Audio::getGaplessBufferedSeconds() const {
+	if (!m_gaplessEnabled || !m_gaplessOutputSampleRate) {
+		return 0;
+	}
+	return (SamplesBuff.bufferFilled() / 2) / m_gaplessOutputSampleRate;
+}
+
+uint32_t Audio::getGaplessStarvations() const {
+	return m_gaplessStarvations.load(std::memory_order_acquire);
+}
+
+size_t Audio::calculateGaplessPaddingWords() const {
+	uint64_t padding = m_codecPaddingValid ? m_codecPaddingSamples : 0;
+	if (m_codec == CODEC_OPUS && m_codecDelayValid && m_lastGranulePosition > m_codecDelaySamples) {
+		const uint64_t validEnd = m_lastGranulePosition - m_codecDelaySamples;
+		if (m_samples_since_start > validEnd) {
+			padding = m_samples_since_start - validEnd;
+		}
+	}
+	padding = std::min<uint64_t>(padding, m_samples_since_start);
+	const uint64_t scaled = gaplessScaleSamples(padding, m_i2s_items.sampleRate, m_gaplessOutputSampleRate);
+	return static_cast<size_t>(std::min<uint64_t>(scaled * 2, SamplesBuff.getBufsize()));
+}
+
+void Audio::resetGaplessPlayback() {
+	m_gaplessEnabled = false;
+	m_gaplessHandoffActive.store(false, std::memory_order_release);
+	m_gaplessPrefetchNotified = false;
+	m_gaplessFinalMarkerPushed = false;
+	m_gaplessStarvationLatched.store(false, std::memory_order_release);
+	m_output_sr = SR_ORIGIN;
+	clearGaplessQueue();
+	SamplesBuff.clearMarkers();
+}
+
+bool Audio::startGaplessNext() {
+	if (!m_gaplessEnabled || !m_gaplessNextQueued || !m_gaplessNextFs || !m_gaplessNextPath.valid() || m_validSamples != 0 || m_f_ID3v1TagFound) {
+		return false;
+	}
+	m_gaplessHandoffActive.store(true, std::memory_order_release);
+	File probe = m_gaplessNextFs->open(m_gaplessNextPath.get());
+	if (!probe) {
+		m_gaplessHandoffActive.store(false, std::memory_order_release);
+		return false;
+	}
+	probe.close();
+	const uint32_t cookie = m_gaplessNextCookie;
+	if (!SamplesBuff.pushMarker(cookie, calculateGaplessPaddingWords())) {
+		m_gaplessHandoffActive.store(false, std::memory_order_release);
+		return false;
+	}
+	m_gaplessNextQueued = false;
+	ps_ptr<char> nextPath;
+	nextPath.assign(m_gaplessNextPath.get());
+	fs::FS *nextFs = m_gaplessNextFs;
+	if (!openLocalFile(*nextFs, nextPath.get(), -1, true)) {
+		AUDIO_LOG_ERROR("gapless handoff failed for {}", nextPath.get());
+		m_gaplessHandoffActive.store(false, std::memory_order_release);
+		stopSong();
+		info(*this, evt_eof, "{}", nextPath.get());
+		return true;
+	}
+	m_gaplessCurrentCookie = cookie;
+	m_gaplessNextFs = nullptr;
+	m_gaplessNextCookie = 0;
+	m_gaplessNextPath.reset();
+	m_gaplessPrefetchNotified = false;
+	return true;
+}
+
+void Audio::notifyGaplessPrefetch() {
+	if (!m_gaplessEnabled || m_gaplessPrefetchNotified) {
+		return;
+	}
+	m_gaplessHandoffActive.store(false, std::memory_order_release);
+	if (!gapless_event_callback) {
+		return;
+	}
+	m_gaplessPrefetchNotified = true;
+	std::lock_guard<std::mutex> lock(m_gaplessMutex);
+	gapless_event_callback(GaplessEvent::Prefetch, m_gaplessCurrentCookie);
+}
+
+void Audio::handleGaplessBoundaries() {
+	uint32_t cookie = 0;
+	while (SamplesBuff.processMarker(cookie, m_f_eof && m_gaplessFinalMarkerPushed)) {
+		m_gaplessStarvationLatched.store(false, std::memory_order_release);
+		if (cookie == UINT32_MAX) {
+			continue;
+		}
+		std::lock_guard<std::mutex> lock(m_gaplessMutex);
+		if (gapless_event_callback) {
+			gapless_event_callback(GaplessEvent::Boundary, cookie);
+		}
+	}
+}
+
+bool Audio::openLocalFile(fs::FS &fs, const char *path, int32_t fileStartTime, bool preserveGaplessPcm, bool gaplessConnect) {
     ps_ptr<char> c_path;
-    ps_ptr<char> audioPath;
     bool         res = false;
     m_fileStartTime = fileStartTime;
     m_codec = CODEC_NONE;
@@ -1404,14 +1718,15 @@ bool Audio::connecttoFS(fs::FS& fs, const char* path, int32_t fileStartTime) {
     if (!path) {
         AUDIO_LOG_ERROR("file path is not set");
         goto exit;
-    } // guard
-    c_path.copy_from(path); // copy from path
+	}
+	c_path.copy_from(path);
     c_path.trim();
     if (!c_path.contains(".")) {
         AUDIO_LOG_ERROR("No file extension found");
         goto exit;
-    } // guard
-    setDefaults(); // free buffers an set defaults
+	}
+	if (!setDefaults(preserveGaplessPcm, gaplessConnect)) goto exit;
+	m_gaplessTrimInitialDelay = fileStartTime <= 0;
 
     if (c_path.ends_with_icase(".mp3")) m_codec = CODEC_MP3;
     if (c_path.ends_with_icase(".m4a")) m_codec = CODEC_M4A;
@@ -1423,7 +1738,7 @@ bool Audio::connecttoFS(fs::FS& fs, const char* path, int32_t fileStartTime) {
     if (c_path.ends_with_icase(".oga")) m_codec = CODEC_OGG;
 
     if (m_codec == CODEC_OGG) m_f_ogg = true;
-    if (m_codec == CODEC_NONE) { // guard
+	if (m_codec == CODEC_NONE) {
         int dotPos = c_path.last_index_of('.');
         AUDIO_LOG_WARN("The {} format is not supported", path + dotPos);
         goto exit;
@@ -1437,6 +1752,9 @@ bool Audio::connecttoFS(fs::FS& fs, const char* path, int32_t fileStartTime) {
     }
     info(*this, evt_info, "Reading file: \"{}\"", c_path.get());
     m_audiofile = fs.open(c_path.get());
+	if (!m_audiofile) {
+		goto exit;
+	}
     m_dataMode = AUDIO_LOCALFILE;
     m_audioFileSize = m_audiofile.size();
     m_f_running = true;
@@ -2763,6 +3081,13 @@ int Audio::read_ID3_Header(uint8_t* data, size_t len) {
                 m_audio_file_duration = (static_cast<uint64_t>(frames) * spf) / samplerate; // may be 0 (if duration < 1s)
                 if (m_audio_file_duration) m_nominal_bitrate = (static_cast<uint64_t>(bytes) * 8) / m_audio_file_duration;
                 m_total_samples_in_file = m_audio_file_duration * samplerate;
+				GaplessTrimMetadata trim;
+				if (gaplessParseLameTag(data, len, xingPos, trim)) {
+					m_codecDelaySamples = trim.delaySamples;
+					m_codecPaddingSamples = trim.paddingSamples;
+					m_codecDelayValid = trim.delayValid;
+					m_codecPaddingValid = trim.paddingValid;
+				}
             }
 
             if (m_nominal_bitrate == 0 && layerIndex == 1) { // no Xing/Info, Layer III
@@ -2841,6 +3166,23 @@ int Audio::read_M4A_Header(uint8_t* data, size_t len) {
     ps_ptr<char> atom_name;
     ps_ptr<char> atom_size;
     uint32_t     idx = 0;
+
+	if (!m_codecDelayValid || !m_codecPaddingValid) {
+		GaplessTrimMetadata trim;
+		if (gaplessParseITunSMPB(data, len, trim)) {
+			m_codecDelaySamples = trim.delaySamples;
+			m_codecPaddingSamples = trim.paddingSamples;
+			m_codecDelayValid = trim.delayValid;
+			m_codecPaddingValid = trim.paddingValid;
+		}
+	}
+	if (!m_codecEditListValid) {
+		int64_t mediaTime = -1;
+		if (gaplessParseElst(data, len, mediaTime)) {
+			m_codecEditListMediaTime = mediaTime;
+			m_codecEditListValid = true;
+		}
+	}
 
     /*
          ftyp
@@ -3643,6 +3985,7 @@ size_t Audio::process_m3u8_ID3_Header(uint8_t* packet) {
 }
 // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
 uint32_t Audio::stopSong() {
+	resetGaplessPlayback();
     m_f_lockInBuffer = true; // wait for the decoding to finish
     uint8_t  maxWait = 0;
     uint32_t currTime = getAudioCurrentTime();
@@ -3680,7 +4023,7 @@ bool Audio::pauseResume() {
     if (isFile() || isStream()) {
         m_f_running = !m_f_running;
         retVal = true;
-        if (!m_f_running) {
+		if (!m_f_running && !m_gaplessEnabled) {
             m_outBuff.clear();
             memset(m_resamplesBuff.get(), 0, m_resamplesBuffSize * sizeof(int16_t)); // Clear SamplesBuffer
             m_validSamples = 0;
@@ -3813,6 +4156,12 @@ void Audio::cacheSamples() {
         m_f_firstCacheSamplesCall = false;
         m_caSa.sourceWordsConsumed = 0;
     }
+	if (m_gaplessEnabled && !m_gaplessTrimInitialized) {
+		m_gaplessTrimInitialized = true;
+		if (m_codecDelayValid && m_gaplessTrimInitialDelay) {
+			m_gaplessDelayRemaining = gaplessScaleSamples(m_codecDelaySamples, m_i2s_items.sampleRate, m_gaplessOutputSampleRate);
+		}
+    }
     bool     continueI2S = true;
     int32_t* sourceBuff = nullptr;
     size_t   sourceWords = 0;
@@ -3835,6 +4184,18 @@ void Audio::cacheSamples() {
     // Decoder -> RingBuffer
     //------------------------------------------------------------------------------------------------------
 
+	if (m_gaplessDelayRemaining && m_caSa.sourceWordsConsumed < sourceWords) {
+		const size_t remainingWords = sourceWords - m_caSa.sourceWordsConsumed;
+		const size_t skipWords = std::min(remainingWords, static_cast<size_t>(m_gaplessDelayRemaining) * 2) & ~static_cast<size_t>(1);
+		m_caSa.sourceWordsConsumed += skipWords;
+		m_gaplessDelayRemaining -= skipWords / 2;
+	}
+	if (m_caSa.sourceWordsConsumed >= sourceWords) {
+		m_caSa.sourceWordsConsumed = 0;
+		m_validSamples = 0;
+		return;
+	}
+
     written = SamplesBuff.write(sourceBuff + m_caSa.sourceWordsConsumed, sourceWords - m_caSa.sourceWordsConsumed);
     m_caSa.sourceWordsConsumed += written;
 
@@ -3847,6 +4208,15 @@ void Audio::cacheSamples() {
 
 // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
 void Audio::playChunk() {
+	handleGaplessBoundaries();
+	const bool waitingForNextTrack = m_gaplessEnabled && SamplesBuff.hasMarkers() && SamplesBuff.wordsToNextMarker() == 0;
+	if (waitingForNextTrack) {
+		if (!m_gaplessStarvationLatched.exchange(true, std::memory_order_acq_rel)) {
+			m_gaplessStarvations.fetch_add(1, std::memory_order_acq_rel);
+		}
+	} else {
+		m_gaplessStarvationLatched.store(false, std::memory_order_release);
+	}
     if (SamplesBuff.bufferFilled() == 0) return; // nothing to do
 
     if (m_f_firstChunkCall) {
@@ -3862,10 +4232,11 @@ void Audio::playChunk() {
 
         while (m_dmaFreeDesc.load(std::memory_order_acquire) > 0) { // m_dmaFreeDesc is atomic!
 
+			handleGaplessBoundaries();
             //------------------------------------------------------------------------------------------------------
             // RingBuffer -> m_i2sWorkBuff
             //------------------------------------------------------------------------------------------------------
-            size_t readWords = std::min(SamplesBuff.bufferFilled(), m_work_words);
+			size_t readWords = std::min(SamplesBuff.wordsToNextMarker(), m_work_words);
             readWords &= ~static_cast<size_t>(1);
             if (readWords == 0) break;
             SamplesBuff.peek(m_i2sWorkBuff.get(), readWords);
@@ -3907,6 +4278,7 @@ void Audio::playChunk() {
             if (bytesConsumed != readWords * sizeof(int16_t)) { AUDIO_LOG_WARN("partial write: {} / {}", bytesConsumed, readWords * sizeof(int16_t)); }
 
             SamplesBuff.bytesRead(bytesConsumed / sizeof(int16_t));
+			handleGaplessBoundaries();
             m_dmaFreeDesc.fetch_sub(1, std::memory_order_release);
         }
     }
@@ -4717,6 +5089,7 @@ void Audio::processLocalFile() {
         } else {
             m_f_stream = true;
             info(*this, evt_info, "stream ready");
+			notifyGaplessPrefetch();
         }
     }
 
@@ -4730,6 +5103,19 @@ void Audio::processLocalFile() {
 
     // end of file reached? - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
     if (m_f_eof) {                        // m_f_eof and m_f_ID3v1TagFound will be set in playAudioData()
+		if (m_validSamples) {
+			playChunk();
+			return;
+		}
+		if (m_gaplessEnabled && !m_gaplessNextQueued && !m_gaplessFinalMarkerPushed && !m_f_ID3v1TagFound) {
+			if (!SamplesBuff.pushMarker(UINT32_MAX, calculateGaplessPaddingWords())) {
+				AUDIO_LOG_WARN("gapless final marker queue is full");
+			}
+			m_gaplessFinalMarkerPushed = true;
+		}
+		if (m_gaplessEnabled && m_gaplessNextQueued && !m_f_ID3v1TagFound && startGaplessNext()) {
+			return;
+		}
         if (SamplesBuff.bufferFilled()) { // something to play before stopSong()
             playChunk();
             return;
@@ -5245,6 +5631,12 @@ void Audio::processWebStreamHLS() {
 void Audio::playAudioData() {
 
     if (m_f_eof || m_f_lockInBuffer || !m_f_stream) {
+		if (m_gaplessEnabled && m_gaplessHandoffActive.load(std::memory_order_acquire) && SamplesBuff.bufferFilled()) {
+			playChunk();
+		}
+		if (m_f_eof && !m_f_lockInBuffer && m_validSamples) {
+			cacheSamples();
+		}
         vTaskDelay(1);
         return;
     } // guard, stream not ready or eof reached or InBuff is locked or not running
@@ -6015,6 +6407,11 @@ int Audio::findNextSync(uint8_t* data, size_t len) {
 void Audio::setDecoderItems() {
     setChannels(m_decoder->getChannels());
     setSampleRate(m_decoder->getSampleRate());
+	if (m_codec == CODEC_M4A && m_codecEditListValid && !m_codecDelayValid && m_codecEditListMediaTime >= 0 && m_m4aHdr.timescale) {
+		const uint64_t delay = static_cast<uint64_t>(m_codecEditListMediaTime) * m_i2s_items.sampleRate / m_m4aHdr.timescale;
+		m_codecDelaySamples = static_cast<uint32_t>(std::min<uint64_t>(delay, UINT32_MAX));
+		m_codecDelayValid = true;
+	}
     setBitsPerSample(m_decoder->getBitsPerSample());
 
     if (m_decoder->arg1()) info(*this, evt_info, "{}", m_decoder->arg1());
@@ -6384,7 +6781,7 @@ bool Audio::setPinout(uint8_t BCLK, uint8_t LRC, uint8_t DOUT, int8_t MCLK) {
         goto exit;
     }
     m_work_words = settings.DMA_FRAME_NUM * 2;
-    SamplesBuff.setBufsize(128 * settings.DMA_FRAME_NUM); // must be a multiple of DMA_FRAME_NUM
+	SamplesBuff.setBufsize(128 * settings.DMA_FRAME_NUM); // must be a multiple of DMA_FRAME_NUM
     if (SamplesBuff.init() == 0) {
         AUDIO_LOG_ERROR("RingBuffer allocation failed");
         result = false;
@@ -6769,18 +7166,14 @@ void Audio::setI2SCommFMT_LSB(bool commFMT) {
 }
 // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
 void Audio::reconfigI2S() {
-
-    i2s_channel_disable(m_i2s_tx_handle);
-
     if (m_i2s_items.commFMT) {
         m_i2s_std_cfg.slot_cfg = I2S_STD_MSB_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO);
     } else {
         m_i2s_std_cfg.slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO);
     }
-    i2s_channel_reconfig_std_slot(m_i2s_tx_handle, &m_i2s_std_cfg.slot_cfg);
 
     if (m_output_sr) {
-        m_resampler.phase = 0; // prepare resampler
+		m_resampler.phase = 0;
         m_resampler.phaseStep = ((uint64_t)m_i2s_items.sampleRate << 32) / m_output_sr;
         m_resampler.g_lpCoeffs = makeButterworthLPF_Q31(m_i2s_items.sampleRate);
         m_resampler.lpLeft = {};
@@ -6790,6 +7183,13 @@ void Audio::reconfigI2S() {
     } else {
         m_i2s_std_cfg.clk_cfg.sample_rate_hz = m_i2s_items.sampleRate;
     }
+
+	if (m_gaplessEnabled) {
+		return;
+	}
+
+	i2s_channel_disable(m_i2s_tx_handle);
+	i2s_channel_reconfig_std_slot(m_i2s_tx_handle, &m_i2s_std_cfg.slot_cfg);
     i2s_channel_reconfig_std_clock(m_i2s_tx_handle, &m_i2s_std_cfg.clk_cfg);
     i2s_channel_enable(m_i2s_tx_handle);
     m_dmaFreeDesc = settings.DMA_DESC_NUM;
@@ -7377,9 +7777,10 @@ void Audio::IIR_calculateCoefficients() { // Infinite Impulse Response (IIR) fil
     const float FcHS = settings.FREQ_HS_HZ;     // Frequency HighShelf(Hz)
     const float QS = settings.QUALITY_SLOPE;    // Quality Slope (Shelf)
 
-    float normFreqLS = FcLS / m_i2s_items.sampleRate;    // filter cut off frequency
-    float normFreqPEQ = FcPKEQ / m_i2s_items.sampleRate; // filter center frequency
-    float normFreqHS = FcHS / m_i2s_items.sampleRate;    // filter cut off frequency
+	const float sampleRate = m_output_sr ? m_output_sr : m_i2s_items.sampleRate;
+	float normFreqLS = FcLS / sampleRate; // filter cut off frequency
+	float normFreqPEQ = FcPKEQ / sampleRate; // filter center frequency
+	float normFreqHS = FcHS / sampleRate; // filter cut off frequency
 
     float total_boost_db = fmax(fmax(fmax(0, m_audio_items.gain_ls_db), m_audio_items.gain_peq_db), m_audio_items.gain_hs_db); // dynamic headroom
     m_audio_items.pre_gain = powf(10.0, -total_boost_db / 20);
@@ -8186,7 +8587,15 @@ uint8_t Audio::determineCodec(uint8_t presumed_codec) {
         AUDIO_LOG_DEBUG("idx {}", idx);
         if (idx == 0) {
             idx = specialIndexOf(InBuff.getReadPtr(), "OpusHead", 127);
-            if (idx >= 28) { res = CODEC_OPUS; }
+			if (idx >= 28) {
+				res = CODEC_OPUS;
+				const int opusHead = idx;
+				if (isFile() && InBuff.readSpace() >= static_cast<size_t>(opusHead + 12)) {
+					const uint8_t *head = InBuff.getReadPtr() + opusHead;
+					m_codecDelaySamples = static_cast<uint32_t>(head[10]) | (static_cast<uint32_t>(head[11]) << 8);
+					m_codecDelayValid = true;
+				}
+			}
             idx = specialIndexOf(InBuff.getReadPtr(), "fLaC", 127);
             if (idx >= 28) { res = CODEC_FLAC; }
             idx = specialIndexOf(InBuff.getReadPtr(), "vorbis", 127);
@@ -8480,8 +8889,12 @@ void Audio::audioTask() {
 
 void Audio::performAudioTask() {
     int32_t dummy[2] = {0};
+	if (m_gaplessEnabled && !m_f_running) {
+		vTaskDelay(1);
+		return;
+	}
     if (m_decoder) {
-        xSemaphoreTake(mutex_audioTask, 0.3 * configTICK_RATE_HZ);
+        xSemaphoreTake(mutex_audioTask, portMAX_DELAY);
         playAudioData();
         xSemaphoreGive(mutex_audioTask);
         gain_ramp();
@@ -8489,12 +8902,14 @@ void Audio::performAudioTask() {
         return;
     } else {
         gain_ramp();
+        xSemaphoreTake(mutex_audioTask, portMAX_DELAY);
         if (SamplesBuff.bufferFilled()) {
             playChunk();
         } else {
             calculateVUlevel(dummy, 0);  // fade out
             calculateSpectrum(dummy, 0); // fade out
         }
+        xSemaphoreGive(mutex_audioTask);
         vTaskDelay(50);
         return;
     }
